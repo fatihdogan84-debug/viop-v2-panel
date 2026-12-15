@@ -1,5 +1,5 @@
 # ==============================================================================
-# CANLI VİOP TARAMA, HABER AKIŞI VE KARAR DESTEK WEB PANELİ (REV.4)
+# CANLI VİOP TARAMA, HABER AKIŞI, PORTFÖY TAKİP VE KARAR DESTEK WEB PANELİ
 # ==============================================================================
 import html
 import os
@@ -44,7 +44,7 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 # 1. SAYFA YAPILANDIRMASI VE ŞİFRE KORUMASI
 # ------------------------------------------------------------------------------
 st.set_page_config(
-    page_title="Saf V2 | VİOP Karar Destek Paneli",
+    page_title="VİOP Karar Destek ve Portföy Paneli",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -62,7 +62,7 @@ def check_password():
     if st.session_state.get("authenticated", False):
         return True
 
-    st.markdown("## 🔒 Saf V2 VİOP Paneli — Giriş")
+    st.markdown("## 🔒 VİOP Karar Destek Paneli — Giriş")
     pwd_input = st.text_input("Erişim Şifresi", type="password")
     if st.button("Giriş Yap", type="primary"):
         if pwd_input == secret_pwd:
@@ -76,7 +76,7 @@ if not check_password():
     st.stop()
 
 # ------------------------------------------------------------------------------
-# 2. SABİTLER VE HİSSE HAVUZU (SAF V2 — 6 LİKİT KONTRAT)
+# 2. SABİTLER, HİSSE HAVUZU VE PORTFÖY DOSYA YÖNETİMİ
 # ------------------------------------------------------------------------------
 TICKERS = {
     "PGSUS.IS": {"ad": "Pegasus",      "hassasiyet": "Brent petrol düşüşü pozitif, yükselişi negatif etkiler; yüksek beta."},
@@ -96,6 +96,35 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json, application/xml, text/xml, */*"
 }
+
+PORTFOLIO_FILE = "portfoy_kayitlari.csv"
+PORTFOLIO_COLS = [
+    "ID", "Kontrat", "Yön", "Adet", "Alış Maliyeti", "Alış Zamanı",
+    "Satış Maliyeti", "Satış Zamanı", "Son Düzenleme"
+]
+
+def load_portfolio():
+    if os.path.exists(PORTFOLIO_FILE):
+        try:
+            df = pd.read_csv(PORTFOLIO_FILE)
+            for col in PORTFOLIO_COLS:
+                if col not in df.columns:
+                    df[col] = "" if "Zaman" in col or "Düzenleme" in col or col in ["Kontrat", "Yön"] else 0.0
+            df = df[PORTFOLIO_COLS].copy()
+            df["ID"] = pd.to_numeric(df["ID"], errors="coerce").fillna(0).astype(int)
+            df["Adet"] = pd.to_numeric(df["Adet"], errors="coerce").fillna(1).astype(int)
+            df["Alış Maliyeti"] = pd.to_numeric(df["Alış Maliyeti"], errors="coerce").fillna(0.0)
+            df["Satış Maliyeti"] = pd.to_numeric(df["Satış Maliyeti"], errors="coerce").fillna(0.0)
+            df["Alış Zamanı"] = df["Alış Zamanı"].fillna("").astype(str)
+            df["Satış Zamanı"] = df["Satış Zamanı"].fillna("").astype(str)
+            df["Son Düzenleme"] = df["Son Düzenleme"].fillna("").astype(str)
+            return df
+        except Exception:
+            pass
+    return pd.DataFrame(columns=PORTFOLIO_COLS)
+
+def save_portfolio(df):
+    df[PORTFOLIO_COLS].to_csv(PORTFOLIO_FILE, index=False)
 
 # ------------------------------------------------------------------------------
 # 3. CANLI HABER, KAP VE EKONOMİ AKIŞI MOTORU
@@ -127,7 +156,6 @@ def _parse_single_feed(symbol, default_cat, query):
             if not raw_title:
                 continue
 
-            # Kaynak adını son tire (-) işaretinden ayır
             if " - " in raw_title:
                 parts = raw_title.rsplit(" - ", 1)
                 clean_title = parts[0].strip()
@@ -136,13 +164,11 @@ def _parse_single_feed(symbol, default_cat, query):
                 clean_title = raw_title
                 source_name = ""
 
-            # Tarih ayrıştırma (TSİ)
             try:
                 dt = parsedate_to_datetime(pub_date_str).astimezone(ZoneInfo("Europe/Istanbul"))
             except Exception:
                 dt = datetime.now(ZoneInfo("Europe/Istanbul"))
 
-            # KAP veya Kategori etiketi belirleme
             upper_t = clean_title.upper()
             is_kap = ("KAP" in upper_t or "KAMUYU AYDINLATMA" in upper_t or "BİLDİRİM" in upper_t) and symbol in ["PGSUS", "AKBNK", "FROTO", "THYAO", "BIMAS", "YKBNK"]
             if is_kap:
@@ -152,7 +178,6 @@ def _parse_single_feed(symbol, default_cat, query):
             else:
                 cat = default_cat
 
-            # Ek alt sembol eşleştirmesi
             detected_sym = symbol
             if symbol == "BIST100":
                 if "DOLAR" in upper_t or "KUR" in upper_t or "USD" in upper_t:
@@ -188,10 +213,8 @@ def fetch_live_news_feed(limit=8):
             except Exception:
                 pass
 
-    # En yeniden en eskiye sırala
     all_items.sort(key=lambda x: x["dt"], reverse=True)
 
-    # Benzer başlıkları temizle (deduplication)
     unique_items = []
     seen_keys = set()
     for it in all_items:
@@ -437,24 +460,117 @@ def seconds_until_next_trigger(now_tr):
     return next_run, int((next_run - now_tr).total_seconds())
 
 # ------------------------------------------------------------------------------
-# 6. YAN MENÜ (KONTROL PANELİ VE RİSK AYARLARI)
+# 6. VERİLERİ ÇEK VE PORTFÖY DURUMUNU HESAPLA
+# ------------------------------------------------------------------------------
+now_tr = datetime.now(ZoneInfo("Europe/Istanbul"))
+now_str = now_tr.strftime("%d.%m.%Y %H:%M")
+eff_time = now_tr - timedelta(minutes=15)
+next_run, wait_sec = seconds_until_next_trigger(now_tr)
+
+# Önce hisse fiyatlarını çek (hem tarama hem portföy anlık değerlemesi için)
+raw_data_map = {}
+latest_prices = {}
+fetch_errors = []
+
+for ticker in TICKERS:
+    df, err = get_history_safe(ticker, period="60d", interval="30m")
+    if df is None or len(df) < 60:
+        fetch_errors.append(err or f"{ticker}: Yetersiz veri satırı ({0 if df is None else len(df)})")
+    else:
+        raw_data_map[ticker] = df
+        latest_prices[ticker.replace(".IS", "")] = float(df["Close"].iloc[-1])
+
+# Portföy verisini yükle ve metriklerini hesapla
+port_df = load_portfolio()
+
+def enrich_portfolio_metrics(df_raw, price_lookup, margin_rate=0.15):
+    if df_raw.empty:
+        return pd.DataFrame(columns=[
+            "ID", "Kontrat", "Yön", "Adet", "Alış Maliyeti", "Alış Zamanı",
+            "Satış Maliyeti", "Satış Zamanı", "Durum", "Anlık / Çıkış",
+            "Net Kâr/Zarar (TL)", "Getiri (%)", "Son Düzenleme"
+        ]), 0.0, 0.0, 0
+
+    rows = []
+    realized_pnl = 0.0
+    unrealized_pnl = 0.0
+    open_count = 0
+
+    for _, r in df_raw.iterrows():
+        kod = str(r["Kontrat"]).strip().upper()
+        yon = str(r["Yön"]).strip().upper()
+        adet = int(r["Adet"])
+        alis = float(r["Alış Maliyeti"])
+        satis = float(r["Satış Maliyeti"])
+        direction = 1 if "LONG" in yon else -1
+
+        is_closed = satis > 0.0
+        if is_closed:
+            ref_price = satis
+            durum = "⚪ KAPALI"
+        else:
+            ref_price = price_lookup.get(kod, alis)
+            durum = "🟢 AÇIK"
+            open_count += 1
+
+        gross = (ref_price - alis) * direction * adet * 100.0
+        comm = (alis + ref_price) * adet * 100.0 * 0.0004
+        net = gross - comm
+
+        est_margin = max(1.0, alis * adet * 100.0 * margin_rate)
+        ret_pct = (net / est_margin) * 100.0 if alis > 0 else 0.0
+
+        if is_closed:
+            realized_pnl += net
+        else:
+            unrealized_pnl += net
+
+        rows.append({
+            "ID": int(r["ID"]),
+            "Kontrat": kod,
+            "Yön": "LONG" if direction == 1 else "SHORT",
+            "Adet": adet,
+            "Alış Maliyeti": round(alis, 2),
+            "Alış Zamanı": r["Alış Zamanı"],
+            "Satış Maliyeti": round(satis, 2),
+            "Satış Zamanı": r["Satış Zamanı"],
+            "Durum": durum,
+            "Anlık / Çıkış": round(ref_price, 2),
+            "Net Kâr/Zarar (TL)": round(net, 2),
+            "Getiri (%)": round(ret_pct, 2),
+            "Son Düzenleme": r["Son Düzenleme"]
+        })
+
+    return pd.DataFrame(rows), realized_pnl, unrealized_pnl, open_count
+
+# ------------------------------------------------------------------------------
+# 7. YAN MENÜ (KONTROL PANELİ VE RİSK AYARLARI)
 # ------------------------------------------------------------------------------
 with st.sidebar:
-    st.header("⚙️ Saf V2 Kontrol Paneli")
+    st.header("⚙️ VİOP Kontrol Paneli")
     if st.button("🔄 Şimdi Tara / Verileri Yenile", type="primary", use_container_width=True):
         st.cache_data.clear()
         st.rerun()
 
     st.divider()
     st.subheader("💰 Sermaye ve Teminat Durumu")
-    capital = st.number_input("Toplam Sermaye (TL)", value=100_000, step=5_000)
+    base_capital = st.number_input("Başlangıç Sermayesi (TL)", value=100_000, step=5_000)
     max_margin = st.number_input("Maks. Aktif Teminat Tavanı (TL)", value=45_000, step=5_000)
-    open_pos_count = st.selectbox("Şu An Açık Pozisyon Sayınız", [0, 1, 2, 3], index=0)
     risk_per_trade = st.number_input("İşlem Başı Maks. Risk (1R - TL)", value=2_000, step=250)
     est_margin_rate = st.slider("Tahmini VİOP Teminat Oranı (%)", 10, 25, 15) / 100.0
 
+    _, real_pnl_sb, unreal_pnl_sb, port_open_cnt = enrich_portfolio_metrics(port_df, latest_prices, est_margin_rate)
+    default_open_idx = min(3, port_open_cnt)
+    open_pos_count = st.selectbox(
+        "Açık Pozisyon Sayısı (Portföyden Otomatik)",
+        [0, 1, 2, 3],
+        index=default_open_idx
+    )
+
+    current_capital = base_capital + real_pnl_sb
     remaining_margin = max(0, max_margin - (open_pos_count * 15_000))
     st.info(
+        f"**Güncel Bakiye (Realize):** {current_capital:,.0f} TL\n\n"
         f"**Kalan Kullanılabilir Teminat:** {remaining_margin:,.0f} TL\n\n"
         f"**Açılabilir Yeni Pozisyon Hakkı:** {max(0, 3 - open_pos_count)} Adet"
     )
@@ -467,13 +583,9 @@ with st.sidebar:
     adx_threshold = st.slider("ADX Trend Eşiği", 20.0, 30.0, 25.0, 0.5)
 
 # ------------------------------------------------------------------------------
-# 7. ANA EKRAN BAŞLIĞI, CANLI HABER AKIŞI VE MAKRO GÖSTERGELER
+# 8. ANA EKRAN BAŞLIĞI, CANLI HABER AKIŞI VE MAKRO GÖSTERGELER
 # ------------------------------------------------------------------------------
-now_tr = datetime.now(ZoneInfo("Europe/Istanbul"))
-eff_time = now_tr - timedelta(minutes=15)
-next_run, wait_sec = seconds_until_next_trigger(now_tr)
-
-st.title("📈 Saf V2 | VİOP Canlı Tarama ve Emir Asistanı")
+st.title("📈 VİOP Canlı Tarama, Portföy ve Emir Asistanı")
 st.caption(
     f"Son Tarama: **{now_tr.strftime('%d.%m.%Y %H:%M:%S')} (TSİ)** | "
     f"Kapanmış Mum Sınırı (~15dk gecikmeli): **{eff_time.strftime('%H:%M')}** | "
@@ -497,18 +609,206 @@ if macro_metrics:
 st.divider()
 
 # ------------------------------------------------------------------------------
-# 8. TÜM HİSSELERİ TARA VE SINIFLANDIR
+# 9. PORTFÖY VE İŞLEM TAKİP ALANI (OTOMATİK ZAMAN DAMGALI)
+# ------------------------------------------------------------------------------
+st.subheader("💼 Portföy ve İşlem Takip Alanı")
+
+enriched_df, realized_pnl, unrealized_pnl, open_pos_total = enrich_portfolio_metrics(
+    port_df, latest_prices, est_margin_rate
+)
+total_pnl = realized_pnl + unrealized_pnl
+
+p_col1, p_col2, p_col3, p_col4 = st.columns(4)
+p_col1.metric("Realize Kâr / Zarar (Kapalı)", f"{realized_pnl:+,.2f} TL")
+p_col2.metric("Anlık Kâr / Zarar (Açık)", f"{unrealized_pnl:+,.2f} TL")
+p_col3.metric("Toplam Net Kâr / Zarar", f"{total_pnl:+,.2f} TL", f"Bakiye: {base_capital + realized_pnl:,.0f} TL")
+p_col4.metric("Açık Pozisyon Adedi", f"{open_pos_total} / 3", f"Toplam İşlem: {len(port_df)}")
+
+# Yeni İşlem Ekleme Formu
+with st.expander("➕ Yeni İşlem / Pozisyon Ekle (Zaman Bilgisi Otomatik İşlenir)", expanded=port_df.empty):
+    with st.form("new_trade_form", clear_on_submit=True):
+        f1, f2, f3, f4 = st.columns([1.2, 1.1, 1.0, 1.3])
+        new_kontrat = f1.selectbox("Kontrat / Hisse", ["PGSUS", "AKBNK", "FROTO", "THYAO", "BIMAS", "YKBNK", "XU030", "DİĞER"])
+        new_yon = f2.selectbox("İşlem Yönü", ["LONG", "SHORT"])
+        new_adet = f3.number_input("Kontrat Adedi", min_value=1, value=1, step=1)
+        default_px = latest_prices.get(new_kontrat, 0.0)
+        new_alis = f4.number_input("Alış / Giriş Maliyeti (TL)", min_value=0.0, value=round(default_px, 2), step=0.05, format="%.2f")
+
+        f5, f6, f7 = st.columns([1.5, 1.3, 1.5])
+        new_alis_zaman = f5.text_input("Alış / Giriş Zamanı (Otomatik TSİ)", value=now_str)
+        new_satis = f6.number_input("Satış / Çıkış Maliyeti (Açık ise 0 bırakın)", min_value=0.0, value=0.0, step=0.05, format="%.2f")
+        new_satis_zaman = f7.text_input("Satış / Çıkış Zamanı (Kapanış girilirse otomatik atanır)", value="")
+
+        submitted = st.form_submit_button("✅ Portföye Kaydet", type="primary")
+        if submitted:
+            if new_alis <= 0:
+                st.error("Lütfen geçerli bir Alış / Giriş Maliyeti girin.")
+            else:
+                edit_ts = datetime.now(ZoneInfo("Europe/Istanbul")).strftime("%d.%m.%Y %H:%M")
+                final_alis_zaman = new_alis_zaman.strip() if new_alis_zaman.strip() else edit_ts
+                if new_satis > 0:
+                    final_satis_zaman = new_satis_zaman.strip() if new_satis_zaman.strip() else edit_ts
+                else:
+                    final_satis_zaman = ""
+
+                next_id = int(port_df["ID"].max()) + 1 if not port_df.empty else 1
+                new_row = pd.DataFrame([{
+                    "ID": next_id,
+                    "Kontrat": new_kontrat,
+                    "Yön": new_yon,
+                    "Adet": int(new_adet),
+                    "Alış Maliyeti": round(float(new_alis), 2),
+                    "Alış Zamanı": final_alis_zaman,
+                    "Satış Maliyeti": round(float(new_satis), 2),
+                    "Satış Zamanı": final_satis_zaman,
+                    "Son Düzenleme": edit_ts
+                }])
+                updated_df = pd.concat([port_df, new_row], ignore_index=True)
+                save_portfolio(updated_df)
+                st.rerun()
+
+# Düzenlenebilir Portföy Tablosu (Satış/Alış edit edildiği an zaman damgası otomatik güncellenir)
+if not enriched_df.empty:
+    st.caption("💡 **İpucu:** Açık bir pozisyonu kapatmak veya düzenlemek için tablodaki **Satış Maliyeti** hücresine çıkış fiyatını yazıp Enter'a basın; **Satış Zamanı** düzenleme yaptığınız anın TSİ saatiyle otomatik dolacaktır.")
+
+    edited_df = st.data_editor(
+        enriched_df,
+        use_container_width=True,
+        hide_index=True,
+        key="portfolio_editor",
+        disabled=["ID", "Durum", "Anlık / Çıkış", "Net Kâr/Zarar (TL)", "Getiri (%)", "Son Düzenleme"],
+        column_config={
+            "ID": st.column_config.NumberColumn("No", width="small"),
+            "Kontrat": st.column_config.SelectboxColumn("Kontrat", options=["PGSUS", "AKBNK", "FROTO", "THYAO", "BIMAS", "YKBNK", "XU030", "DİĞER"]),
+            "Yön": st.column_config.SelectboxColumn("Yön", options=["LONG", "SHORT"]),
+            "Adet": st.column_config.NumberColumn("Adet", min_value=1, step=1, format="%d"),
+            "Alış Maliyeti": st.column_config.NumberColumn("Alış Maliyeti (TL)", min_value=0.0, step=0.05, format="%.2f"),
+            "Alış Zamanı": st.column_config.TextColumn("Alış Zamanı"),
+            "Satış Maliyeti": st.column_config.NumberColumn("Satış Maliyeti (TL)", min_value=0.0, step=0.05, format="%.2f"),
+            "Satış Zamanı": st.column_config.TextColumn("Satış Zamanı"),
+            "Durum": st.column_config.TextColumn("Durum"),
+            "Anlık / Çıkış": st.column_config.NumberColumn("Anlık / Çıkış (TL)", format="%.2f"),
+            "Net Kâr/Zarar (TL)": st.column_config.NumberColumn("Net Kâr/Zarar (TL)", format="%+.2f"),
+            "Getiri (%)": st.column_config.NumberColumn("Getiri (%)", format="%+.2f%%"),
+            "Son Düzenleme": st.column_config.TextColumn("Son Düzenleme")
+        }
+    )
+
+    # Tablo üzerinde yapılan değişiklikleri yakala ve edit zamanını otomatik işle
+    edit_now = datetime.now(ZoneInfo("Europe/Istanbul")).strftime("%d.%m.%Y %H:%M")
+    rebuilt_rows = []
+    has_changes = False
+
+    for idx in range(len(edited_df)):
+        ed_row = edited_df.iloc[idx]
+        orig_row = port_df.iloc[idx]
+
+        new_k = str(ed_row["Kontrat"]).strip().upper()
+        new_y = str(ed_row["Yön"]).strip().upper()
+        new_a = int(ed_row["Adet"])
+        new_buy = round(float(ed_row["Alış Maliyeti"]), 2)
+        new_buy_t = str(ed_row["Alış Zamanı"]).strip()
+        new_sell = round(float(ed_row["Satış Maliyeti"]), 2)
+        new_sell_t = str(ed_row["Satış Zamanı"]).strip()
+        last_mod = str(orig_row["Son Düzenleme"])
+
+        orig_buy = round(float(orig_row["Alış Maliyeti"]), 2)
+        orig_buy_t = str(orig_row["Alış Zamanı"]).strip()
+        orig_sell = round(float(orig_row["Satış Maliyeti"]), 2)
+        orig_sell_t = str(orig_row["Satış Zamanı"]).strip()
+
+        row_modified = (
+            new_k != str(orig_row["Kontrat"]).strip().upper()
+            or new_y != str(orig_row["Yön"]).strip().upper()
+            or new_a != int(orig_row["Adet"])
+            or abs(new_buy - orig_buy) > 1e-6
+            or new_buy_t != orig_buy_t
+            or abs(new_sell - orig_sell) > 1e-6
+            or new_sell_t != orig_sell_t
+        )
+
+        if row_modified:
+            has_changes = True
+            last_mod = edit_now
+            # Alış maliyeti değiştiyse ve kullanıcı saati elle değiştirmediyse edit anını yaz
+            if abs(new_buy - orig_buy) > 1e-6 and new_buy_t == orig_buy_t:
+                new_buy_t = edit_now
+            # Satış maliyeti girildiyse veya değiştiyse ve kullanıcı saati elle değiştirmediyse edit anını yaz
+            if abs(new_sell - orig_sell) > 1e-6 and new_sell_t == orig_sell_t:
+                if new_sell > 0:
+                    new_sell_t = edit_now
+                else:
+                    new_sell_t = ""
+
+        rebuilt_rows.append({
+            "ID": int(orig_row["ID"]),
+            "Kontrat": new_k,
+            "Yön": new_y,
+            "Adet": new_a,
+            "Alış Maliyeti": new_buy,
+            "Alış Zamanı": new_buy_t,
+            "Satış Maliyeti": new_sell,
+            "Satış Zamanı": new_sell_t,
+            "Son Düzenleme": last_mod
+        })
+
+    if has_changes:
+        save_portfolio(pd.DataFrame(rebuilt_rows))
+        st.rerun()
+
+    # Satır Silme ve CSV Yedekleme Araç Çubuğu
+    b1, b2, b3 = st.columns([1.4, 1.2, 1.8])
+    with b1:
+        del_id = st.selectbox(
+            "Silinecek İşlem No",
+            options=port_df["ID"].tolist(),
+            format_func=lambda x: f"İşlem #{x} ({port_df.loc[port_df['ID']==x, 'Kontrat'].values[0]})",
+            label_visibility="collapsed"
+        )
+    with b2:
+        if st.button("🗑️ Seçili İşlemi Sil", use_container_width=True):
+            filtered = port_df[port_df["ID"] != del_id].reset_index(drop=True)
+            save_portfolio(filtered)
+            st.rerun()
+    with b3:
+        csv_bytes = port_df.to_csv(index=False).encode("utf-8-sig")
+        st.download_button(
+            "📥 Portföy Yedeği İndir (CSV)",
+            data=csv_bytes,
+            file_name=f"viop_portfoy_{now_tr.strftime('%Y%m%d_%H%M')}.csv",
+            mime="text/csv",
+            use_container_width=True
+        )
+else:
+    st.info("Portföyünüzde henüz kayıtlı işlem bulunmuyor. Yukarıdaki **'Yeni İşlem / Pozisyon Ekle'** bölümünden ilk kaydınızı girebilirsiniz.")
+
+with st.expander("📤 Yedekten Portföy Geri Yükle (CSV)"):
+    uploaded_csv = st.file_uploader("Daha önce indirdiğiniz portföy CSV dosyasını seçin:", type=["csv"])
+    if uploaded_csv is not None:
+        try:
+            restored = pd.read_csv(uploaded_csv)
+            if set(PORTFOLIO_COLS).issubset(set(restored.columns)):
+                save_portfolio(restored[PORTFOLIO_COLS])
+                st.success("Portföy yedeği başarıyla geri yüklendi!")
+                st.rerun()
+            else:
+                st.error("CSV dosya formatı uyumlu değil.")
+        except Exception as ex:
+            st.error(f"Dosya okuma hatası: {ex}")
+
+st.divider()
+
+# ------------------------------------------------------------------------------
+# 10. TÜM HİSSELERİ TARA VE SINIFLANDIR
 # ------------------------------------------------------------------------------
 gir_list, hazirlan_list, pasif_list = [], [], []
 chart_data_map = {}
-fetch_errors = []
 
 with st.spinner("6 VİOP kontratı analiz ediliyor..."):
     for ticker, info in TICKERS.items():
-        df, err = get_history_safe(ticker, period="60d", interval="30m")
-        if df is None or len(df) < 60:
-            fetch_errors.append(err or f"{ticker}: Yetersiz veri satırı ({0 if df is None else len(df)})")
+        if ticker not in raw_data_map:
             continue
+        df = raw_data_map[ticker]
 
         now_naive = now_tr.replace(tzinfo=None)
         cutoff_bar_start = now_naive - timedelta(minutes=45)
@@ -634,7 +934,7 @@ if fetch_errors:
             st.code(e, language="text")
 
 # ------------------------------------------------------------------------------
-# 9. BÖLÜM 1: [GİR] KARTLARI
+# 11. BÖLÜM 1: [GİR] KARTLARI
 # ------------------------------------------------------------------------------
 st.subheader(f"🟢 1. [GİR] — Aktif Sinyal Oluşan Kontratlar ({len(gir_list)})")
 if not gir_list:
@@ -672,7 +972,7 @@ else:
                     st.write(f"- {n}")
 
 # ------------------------------------------------------------------------------
-# 10. BÖLÜM 2: [HAZIRLAN] KARTLARI
+# 12. BÖLÜM 2: [HAZIRLAN] KARTLARI
 # ------------------------------------------------------------------------------
 st.subheader(f"🟡 2. [HAZIRLAN] — Trend Güçlü (ADX > {adx_threshold}), Tetik Beklenenler ({len(hazirlan_list)})")
 if not hazirlan_list:
@@ -698,14 +998,14 @@ else:
                     st.write(f"- {n}")
 
 # ------------------------------------------------------------------------------
-# 11. BÖLÜM 3: [PASİF / NAKİT] TABLOSU
+# 13. BÖLÜM 3: [PASİF / NAKİT] TABLOSU
 # ------------------------------------------------------------------------------
 st.subheader(f"⚪ 3. [PASİF / NAKİT] — Trend Zayıf (ADX <= {adx_threshold})")
 if pasif_list:
     st.dataframe(pd.DataFrame(pasif_list), use_container_width=True, hide_index=True)
 
 # ------------------------------------------------------------------------------
-# 12. İNTERAKTİF 30DK TEKNİK GRAFİK İNCELEME
+# 14. İNTERAKTİF 30DK TEKNİK GRAFİK İNCELEME
 # ------------------------------------------------------------------------------
 st.divider()
 st.subheader("📊 İnteraktif 30 Dakikalık Grafik Kontrolü")
@@ -739,7 +1039,7 @@ if selected_ticker in chart_data_map:
     st.plotly_chart(fig, use_container_width=True)
 
 # ------------------------------------------------------------------------------
-# 13. OTOMATİK YENİLEME VE SESLİ UYARI SCRİPTİ
+# 15. OTOMATİK YENİLEME VE SESLİ UYARI SCRİPTİ
 # ------------------------------------------------------------------------------
 js_parts = ["<script>"]
 if sound_alert and len(gir_list) > 0:
