@@ -1,0 +1,595 @@
+# ==============================================================================
+# SAF V2 CANLI VİOP TARAMA VE KARAR DESTEK WEB PANELİ (STREAMLIT - REV.3)
+# Doğrudan Yahoo Chart API + SSL Sertifika Düzeltmesi + Çoklu Yedek Motor
+# ==============================================================================
+import os
+import shutil
+import warnings
+warnings.filterwarnings("ignore")
+
+# Windows Türkçe karakterli kullanıcı yolu (SSL sertifika) düzeltmesi
+try:
+    import certifi
+    ascii_cert_dir = os.path.join(os.environ.get("SystemDrive", "C:") + os.sep, "ProgramData", "viop_panel_certs")
+    os.makedirs(ascii_cert_dir, exist_ok=True)
+    ascii_cert_path = os.path.join(ascii_cert_dir, "cacert.pem")
+    if not os.path.exists(ascii_cert_path):
+        shutil.copyfile(certifi.where(), ascii_cert_path)
+    os.environ["CURL_CA_BUNDLE"] = ascii_cert_path
+    os.environ["SSL_CERT_FILE"] = ascii_cert_path
+    os.environ["REQUESTS_CA_BUNDLE"] = ascii_cert_path
+except Exception:
+    pass
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import requests
+import streamlit as st
+import streamlit.components.v1 as components
+import urllib3
+import yfinance as yf
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+# ------------------------------------------------------------------------------
+# 1. SAYFA YAPILANDIRMASI VE ŞİFRE KORUMASI
+# ------------------------------------------------------------------------------
+st.set_page_config(
+    page_title="Saf V2 | VİOP Karar Destek Paneli",
+    page_icon="📈",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
+
+def check_password():
+    try:
+        secret_pwd = st.secrets.get("APP_PASSWORD", None)
+    except Exception:
+        secret_pwd = None
+
+    if not secret_pwd:
+        return True
+
+    if st.session_state.get("authenticated", False):
+        return True
+
+    st.markdown("## 🔒 Saf V2 VİOP Paneli — Giriş")
+    pwd_input = st.text_input("Erişim Şifresi", type="password")
+    if st.button("Giriş Yap", type="primary"):
+        if pwd_input == secret_pwd:
+            st.session_state["authenticated"] = True
+            st.rerun()
+        else:
+            st.error("Hatalı şifre. Lütfen tekrar deneyin.")
+    return False
+
+if not check_password():
+    st.stop()
+
+# ------------------------------------------------------------------------------
+# 2. SABİTLER VE HİSSE HAVUZU (SAF V2 — 6 LİKİT KONTRAT)
+# ------------------------------------------------------------------------------
+TICKERS = {
+    "PGSUS.IS": {"ad": "Pegasus",      "hassasiyet": "Brent petrol düşüşü pozitif, yükselişi negatif etkiler; yüksek beta."},
+    "AKBNK.IS": {"ad": "Akbank",       "hassasiyet": "TCMB faiz kararları, enflasyon verisi ve tahvil faizlerine yüksek duyarlılık."},
+    "FROTO.IS": {"ad": "Ford Otosan",  "hassasiyet": "EUR/TL paritesi, Avrupa ticari araç pazarı ve ihracat verilerine duyarlı."},
+    "THYAO.IS": {"ad": "Türk Hava Y.", "hassasiyet": "Brent petrol, jeopolitik haber akışı ve aylık yolcu trafik verilerine duyarlı."},
+    "BIMAS.IS": {"ad": "BİM Mağaza",   "hassasiyet": "Defansif perakende; enflasyon ve asgari ücret beklentilerinden etkilenir."},
+    "YKBNK.IS": {"ad": "Yapı Kredi",   "hassasiyet": "Bankacılık endeksi (XBANK) öncüsü; faiz ve CDS hareketlerine hızlı tepki verir."}
+}
+
+# ------------------------------------------------------------------------------
+# 3. TEKNİK İNDİKATÖR FONKSİYONLARI
+# ------------------------------------------------------------------------------
+def wma(series, period):
+    weights = np.arange(1, period + 1)
+    return series.rolling(period).apply(lambda x: np.dot(x, weights) / weights.sum(), raw=True)
+
+def hma(series, period=55):
+    half_len = int(period / 2)
+    sqrt_len = int(np.sqrt(period))
+    return wma(2 * wma(series, half_len) - wma(series, period), sqrt_len)
+
+def atr(df, period=14):
+    high, low, close = df["High"], df["Low"], df["Close"]
+    tr = pd.concat([
+        high - low,
+        (high - close.shift(1)).abs(),
+        (low - close.shift(1)).abs()
+    ], axis=1).max(axis=1)
+    return tr.ewm(alpha=1/period, adjust=False).mean()
+
+def adx(df, period=14):
+    high, low = df["High"], df["Low"]
+    plus_dm = high.diff()
+    minus_dm = -low.diff()
+    plus_dm = np.where((plus_dm > minus_dm) & (plus_dm > 0), plus_dm, 0.0)
+    minus_dm = np.where((minus_dm > plus_dm) & (minus_dm > 0), minus_dm, 0.0)
+
+    atr_val = atr(df, period)
+    plus_di = 100 * pd.Series(plus_dm, index=df.index).ewm(alpha=1/period, adjust=False).mean() / atr_val
+    minus_di = 100 * pd.Series(minus_dm, index=df.index).ewm(alpha=1/period, adjust=False).mean() / atr_val
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di + 1e-9)
+    return dx.ewm(alpha=1/period, adjust=False).mean()
+
+def supertrend(df, period=10, multiplier=3.0):
+    hl2 = (df["High"] + df["Low"]) / 2
+    atr_val = atr(df, period)
+    upper = hl2 + multiplier * atr_val
+    lower = hl2 - multiplier * atr_val
+
+    st_val = np.zeros(len(df))
+    direction = np.ones(len(df))
+    for i in range(1, len(df)):
+        if df["Close"].iloc[i] > upper.iloc[i-1]:
+            direction[i] = 1
+        elif df["Close"].iloc[i] < lower.iloc[i-1]:
+            direction[i] = -1
+        else:
+            direction[i] = direction[i-1]
+            if direction[i] == 1 and lower.iloc[i] < lower.iloc[i-1]:
+                lower.iloc[i] = lower.iloc[i-1]
+            if direction[i] == -1 and upper.iloc[i] > upper.iloc[i-1]:
+                upper.iloc[i] = upper.iloc[i-1]
+        st_val[i] = lower.iloc[i] if direction[i] == 1 else upper.iloc[i]
+    return pd.Series(st_val, index=df.index), pd.Series(direction, index=df.index)
+
+def daily_vwap(df):
+    tp = (df["High"] + df["Low"] + df["Close"]) / 3
+    vol = df["Volume"].replace(0, 1)
+    dates = df.index.date
+    return (tp * vol).groupby(dates).cumsum() / vol.groupby(dates).cumsum()
+
+# ------------------------------------------------------------------------------
+# 4. ÇOKLU KAYNAKLI VERİ ÇEKME MOTORU (DIRECT YAHOO API + YFINANCE YEDEK)
+# ------------------------------------------------------------------------------
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/json"
+}
+
+def _fetch_yahoo_direct(ticker, period="60d", interval="30m"):
+    last_err = None
+    for host in ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]:
+        url = f"https://{host}/v8/finance/chart/{ticker}"
+        params = {"range": period, "interval": interval, "includePrePost": "false"}
+        for verify_ssl in [True, False]:
+            try:
+                resp = requests.get(url, params=params, headers=HEADERS, timeout=12, verify=verify_ssl)
+                if resp.status_code != 200:
+                    last_err = f"HTTP {resp.status_code} ({host})"
+                    continue
+                payload = resp.json()
+                chart = payload.get("chart", {})
+                if chart.get("error"):
+                    last_err = str(chart["error"])
+                    continue
+                results = chart.get("result") or []
+                if not results or "timestamp" not in results[0]:
+                    last_err = f"Zaman damgası yok ({host})"
+                    continue
+
+                res = results[0]
+                ts = res["timestamp"]
+                quote = res["indicators"]["quote"][0]
+                df = pd.DataFrame({
+                    "Open": quote.get("open"),
+                    "High": quote.get("high"),
+                    "Low": quote.get("low"),
+                    "Close": quote.get("close"),
+                    "Volume": quote.get("volume"),
+                }, index=pd.to_datetime(ts, unit="s", utc=True))
+                df.index = df.index.tz_convert("Europe/Istanbul").tz_localize(None)
+                df = df.dropna(subset=["Close"])
+                df["Volume"] = df["Volume"].fillna(0)
+                if not df.empty:
+                    return df
+            except Exception as e:
+                last_err = f"{host} (ssl={verify_ssl}): {type(e).__name__} - {str(e)[:120]}"
+    raise RuntimeError(last_err or "Direct API yanıt vermedi")
+
+@st.cache_data(ttl=240, show_spinner=False)
+def _cached_history(ticker, period, interval):
+    # 1. Önce doğrudan Yahoo Chart API dene (curl_cffi bağımsız)
+    try:
+        return _fetch_yahoo_direct(ticker, period, interval)
+    except Exception as direct_err:
+        # 2. Yedek olarak yfinance dene
+        try:
+            df = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=False)
+            if df is not None and not df.empty:
+                df.index = pd.to_datetime(df.index)
+                if df.index.tz is not None:
+                    df.index = df.index.tz_convert("Europe/Istanbul").tz_localize(None)
+                return df[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
+        except Exception as yf_err:
+            raise RuntimeError(f"Direct API: {direct_err} | yfinance: {yf_err}")
+        raise RuntimeError(f"Direct API: {direct_err} | yfinance: Boş tablo")
+
+def get_history_safe(ticker, period="60d", interval="30m"):
+    try:
+        df = _cached_history(ticker, period, interval)
+        return df, None
+    except Exception as e1:
+        if interval == "30m":
+            try:
+                df = _cached_history(ticker, period, "1h")
+                return df, None
+            except Exception as e2:
+                return None, f"{ticker} -> {str(e1)}"
+        return None, f"{ticker} -> {str(e1)}"
+
+def fetch_macro_data():
+    symbols = {"XU100.IS": "BIST 100", "BZ=F": "Brent Petrol", "USDTRY=X": "Dolar/TL", "^IXIC": "Nasdaq"}
+    metrics = []
+    macro_flags = {}
+    for sym, name in symbols.items():
+        df, _ = get_history_safe(sym, period="5d", interval="1d")
+        if df is not None and len(df) >= 2:
+            val = float(df["Close"].iloc[-1])
+            prev = float(df["Close"].iloc[-2])
+            chg = (val / prev - 1) * 100
+            macro_flags[sym] = chg
+            metrics.append({"name": name, "val": val, "chg": chg})
+        else:
+            macro_flags[sym] = 0.0
+    return metrics, macro_flags
+
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_stock_news(ticker, brent_chg):
+    notes = [TICKERS[ticker]["hassasiyet"]]
+    if ticker in ["THYAO.IS", "PGSUS.IS"] and abs(brent_chg) >= 1.5:
+        etki = "POZİTİF katalizör" if brent_chg < 0 else "NEGATİF baskı"
+        notes.append(f"Brent petrolde {brent_chg:+.2f}% hareket var -> Havacılık için {etki}!")
+    if ticker in ["AKBNK.IS", "YKBNK.IS"]:
+        notes.append("Saat 10:00 (Enflasyon) ve 14:00 (TCMB/Rezerv) veri saatlerinde kademe makası açılabilir.")
+    try:
+        resp = requests.get(
+            f"https://query1.finance.yahoo.com/v1/finance/search?q={ticker}&newsCount=3",
+            headers=HEADERS, timeout=6, verify=False
+        )
+        if resp.status_code == 200:
+            news_items = resp.json().get("news", [])
+            titles = [n.get("title") for n in news_items if n.get("title")]
+            if titles:
+                notes.append("Haber Akışı: " + " // ".join(titles[:2]))
+    except Exception:
+        pass
+    return notes
+
+def seconds_until_next_trigger(now_tr):
+    candidates = []
+    for add_h in [0, 1]:
+        base = now_tr.replace(minute=0, second=15, microsecond=0) + timedelta(hours=add_h)
+        candidates.append(base.replace(minute=15))
+        candidates.append(base.replace(minute=45))
+    next_run = min([c for c in candidates if c > now_tr])
+    return next_run, int((next_run - now_tr).total_seconds())
+
+# ------------------------------------------------------------------------------
+# 5. YAN MENÜ (KONTROL PANELİ VE RİSK AYARLARI)
+# ------------------------------------------------------------------------------
+with st.sidebar:
+    st.header("⚙️ Saf V2 Kontrol Paneli")
+    if st.button("🔄 Şimdi Tara / Verileri Yenile", type="primary", use_container_width=True):
+        st.cache_data.clear()
+        st.rerun()
+
+    st.divider()
+    st.subheader("💰 Sermaye ve Teminat Durumu")
+    capital = st.number_input("Toplam Sermaye (TL)", value=100_000, step=5_000)
+    max_margin = st.number_input("Maks. Aktif Teminat Tavanı (TL)", value=45_000, step=5_000)
+    open_pos_count = st.selectbox("Şu An Açık Pozisyon Sayınız", [0, 1, 2, 3], index=0)
+    risk_per_trade = st.number_input("İşlem Başı Maks. Risk (1R - TL)", value=2_000, step=250)
+    est_margin_rate = st.slider("Tahmini VİOP Teminat Oranı (%)", 10, 25, 15) / 100.0
+
+    remaining_margin = max(0, max_margin - (open_pos_count * 15_000))
+    st.info(
+        f"**Kalan Kullanılabilir Teminat:** {remaining_margin:,.0f} TL\n\n"
+        f"**Açılabilir Yeni Pozisyon Hakkı:** {max(0, 3 - open_pos_count)} Adet"
+    )
+
+    st.divider()
+    st.subheader("⏱️ Zamanlayıcı ve Bildirim")
+    auto_refresh = st.checkbox("xx:15 ve xx:45'te Otomatik Yenile", value=True)
+    sound_alert = st.checkbox("GİR Sinyalinde Sesli Uyarı Çal", value=True)
+    adx_threshold = st.slider("ADX Trend Eşiği", 20.0, 30.0, 25.0, 0.5)
+
+# ------------------------------------------------------------------------------
+# 6. ANA EKRAN BAŞLIĞI VE MAKRO GÖSTERGELER
+# ------------------------------------------------------------------------------
+now_tr = datetime.now(ZoneInfo("Europe/Istanbul"))
+eff_time = now_tr - timedelta(minutes=15)
+next_run, wait_sec = seconds_until_next_trigger(now_tr)
+
+st.title("📈 Saf V2 | VİOP Canlı Tarama ve Emir Asistanı")
+st.caption(
+    f"Son Tarama: **{now_tr.strftime('%d.%m.%Y %H:%M:%S')} (TSİ)** | "
+    f"Kapanmış Mum Sınırı (~15dk gecikmeli): **{eff_time.strftime('%H:%M')}** | "
+    f"Sonraki Otomatik Tarama: **{next_run.strftime('%H:%M')}**"
+)
+
+with st.spinner("Piyasa ve hisse verileri çekiliyor..."):
+    macro_metrics, macro_flags = fetch_macro_data()
+
+if macro_metrics:
+    cols = st.columns(len(macro_metrics))
+    for col, m in zip(cols, macro_metrics):
+        col.metric(label=m["name"], value=f"{m['val']:,.2f}", delta=f"{m['chg']:+.2f}%")
+
+st.divider()
+
+# ------------------------------------------------------------------------------
+# 7. TÜM HİSSELERİ TARA VE SINIFLANDIR
+# ------------------------------------------------------------------------------
+gir_list, hazirlan_list, pasif_list = [], [], []
+chart_data_map = {}
+fetch_errors = []
+
+with st.spinner("6 VİOP kontratı analiz ediliyor..."):
+    for ticker, info in TICKERS.items():
+        df, err = get_history_safe(ticker, period="60d", interval="30m")
+        if df is None or len(df) < 60:
+            fetch_errors.append(err or f"{ticker}: Yetersiz veri satırı ({0 if df is None else len(df)})")
+            continue
+
+        now_naive = now_tr.replace(tzinfo=None)
+        cutoff_bar_start = now_naive - timedelta(minutes=45)
+        df_closed = df[df.index <= cutoff_bar_start].copy()
+        if len(df_closed) < 60:
+            df_closed = df.iloc[:-1].copy()
+
+        df_2h = df_closed.resample("2h").agg({
+            "Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"
+        }).dropna()
+        df_2h["EMA200_2H"] = df_2h["Close"].ewm(span=200, adjust=False).mean()
+        df_2h["ADX_2H"] = adx(df_2h, 14)
+
+        df_closed["HMA55"] = hma(df_closed["Close"], 55)
+        df_closed["VWAP"] = daily_vwap(df_closed)
+        df_closed["ST_VAL"], df_closed["ST_DIR"] = supertrend(df_closed, 10, 3.0)
+        df_closed["ATR"] = atr(df_closed, 14)
+        chart_data_map[ticker] = df_closed
+
+        last = df_closed.iloc[-1]
+        bar_time_str = df_closed.index[-1].strftime("%d.%m %H:%M")
+        latest_tick = float(df["Close"].iloc[-1])
+
+        ema200_2h = float(df_2h["EMA200_2H"].iloc[-1])
+        adx_2h = float(df_2h["ADX_2H"].iloc[-1])
+        close_2h = float(df_2h["Close"].iloc[-1])
+
+        price = float(last["Close"])
+        high = float(last["High"])
+        low = float(last["Low"])
+        hma55 = float(last["HMA55"])
+        vwap = float(last["VWAP"])
+        st_val = float(last["ST_VAL"])
+        st_dir = int(last["ST_DIR"])
+        atr_val = float(last["ATR"])
+
+        if adx_2h <= adx_threshold:
+            pasif_list.append({
+                "Kod": ticker.replace(".IS", ""),
+                "Şirket": info["ad"],
+                "Son Spot (TL)": round(latest_tick, 2),
+                "2s ADX": round(adx_2h, 1),
+                "2s 200 EMA": round(ema200_2h, 2),
+                "Durum": f"ADX ({adx_2h:.1f}) <= {adx_threshold} — Yatay/Testere Piyasa (Nakitte Bekle)"
+            })
+            continue
+
+        trend_dir = 1 if close_2h > ema200_2h else -1
+        yon_str = "LONG (ALIŞ / UZUN)" if trend_dir == 1 else "SHORT (SATIŞ / KISA)"
+        zone_top = max(hma55, vwap)
+        zone_bot = min(hma55, vwap)
+        planned_entry = zone_top if trend_dir == 1 else zone_bot
+
+        is_gir = False
+        if trend_dir == 1:
+            if st_dir == 1 and price >= hma55 and low <= zone_top * 1.005:
+                is_gir = True
+                planned_entry = price
+                durum_notu = f"2s Trend YUKARI + 30d SuperTrend YEŞİL + {bar_time_str} mumu HMA55/VWAP desteğinden onaylı kapandı."
+            elif st_dir == 1:
+                durum_notu = f"Trend ve SuperTrend YEŞİL; fiyat ({price:.2f}) pullback bölgesinin ({zone_bot:.2f} - {zone_top:.2f}) üzerinde. Geri çekilme bekleniyor."
+            else:
+                durum_notu = f"2s Ana yön YUKARI ancak 30d SuperTrend henüz KIRMIZI ({st_val:.2f}). SuperTrend yeşile dönünce tetiklenir."
+        else:
+            if st_dir == -1 and price <= hma55 and high >= zone_bot * 0.995:
+                is_gir = True
+                planned_entry = price
+                durum_notu = f"2s Trend AŞAĞI + 30d SuperTrend KIRMIZI + {bar_time_str} mumu HMA55/VWAP direncinden reddedilip kapandı."
+            elif st_dir == -1:
+                durum_notu = f"Trend ve SuperTrend KIRMIZI; fiyat ({price:.2f}) tepki bölgesinin ({zone_bot:.2f} - {zone_top:.2f}) altında. Pullback bekleniyor."
+            else:
+                durum_notu = f"2s Ana yön AŞAĞI ancak 30d SuperTrend henüz YEŞİL ({st_val:.2f}). SuperTrend kırmızıya dönünce tetiklenir."
+
+        stop_dist = 2.0 * atr_val
+        contract_margin = planned_entry * 100 * est_margin_rate
+        qty_risk = int(risk_per_trade // (stop_dist * 100))
+        qty_margin = int(min(15_000, remaining_margin) // contract_margin) if remaining_margin > 0 else 0
+        qty = max(1, min(qty_risk, max(1, qty_margin)))
+
+        stop_level = planned_entry - (stop_dist * trend_dir)
+        tp1_1r = planned_entry + (1.0 * stop_dist * trend_dir)
+        tp2_15r = planned_entry + (1.5 * stop_dist * trend_dir)
+        tp3_25r = planned_entry + (2.5 * stop_dist * trend_dir)
+
+        haberler = fetch_stock_news(ticker, macro_flags.get("BZ=F", 0.0))
+
+        rec = {
+            "ticker": ticker,
+            "kod": ticker.replace(".IS", ""),
+            "ad": info["ad"],
+            "bar_time": bar_time_str,
+            "latest_tick": latest_tick,
+            "yon": yon_str,
+            "dir": trend_dir,
+            "adx": adx_2h,
+            "ema200": ema200_2h,
+            "hma55": hma55,
+            "vwap": vwap,
+            "st_val": st_val,
+            "atr": atr_val,
+            "entry": planned_entry,
+            "stop_dist": stop_dist,
+            "stop": stop_level,
+            "qty": qty,
+            "risk_tl": qty * stop_dist * 100,
+            "margin_tl": qty * contract_margin,
+            "tp1": tp1_1r,
+            "tp2": tp2_15r,
+            "tp3": tp3_25r,
+            "durum_notu": durum_notu,
+            "haberler": haberler
+        }
+
+        if is_gir:
+            gir_list.append(rec)
+        else:
+            hazirlan_list.append(rec)
+
+if fetch_errors:
+    with st.expander("⚠️ Veri Bağlantı Uyarıları (Detay için tıklayın)", expanded=True):
+        st.warning("Bazı hisseler için veri alınamadı. Aşağıdaki teknik hata detayını kontrol edin:")
+        for e in fetch_errors:
+            st.code(e, language="text")
+
+# ------------------------------------------------------------------------------
+# 8. BÖLÜM 1: [GİR] KARTLARI
+# ------------------------------------------------------------------------------
+st.subheader(f"🟢 1. [GİR] — Aktif Sinyal Oluşan Kontratlar ({len(gir_list)})")
+if not gir_list:
+    st.success("Şu an kapanmış 30dk mumda tüm şartları aynı anda sağlayan aktif GİR sinyali yok. Disiplini koruyun.")
+else:
+    if open_pos_count >= 3:
+        st.warning("⚠️ Dikkat: Maksimum açık pozisyon sınırına (3/3) ulaştınız. Mevcut pozisyonlardan biri kapanmadan yeni işlem açmayın.")
+
+    for r in gir_list:
+        box = st.container(border=True)
+        with box:
+            c1, c2, c3, c4 = st.columns([2, 1.5, 1.5, 1.5])
+            c1.markdown(f"### {'🟢' if r['dir']==1 else '🔴'} {r['kod']} ({r['ad']})")
+            c1.markdown(f"**Yön:** `{r['yon']}` | **Mum:** `{r['bar_time']}`")
+            c2.metric("Spot Giriş Bölgesi", f"{r['entry']:.2f} TL", f"Son: {r['latest_tick']:.2f} TL")
+            c3.metric("Kontrat Adedi", f"{r['qty']} Adet", f"Teminat: ~{r['margin_tl']:,.0f} TL")
+            c4.metric("Spot Stop-Loss", f"{r['stop']:.2f} TL", f"Risk: {r['risk_tl']:,.0f} TL")
+
+            st.markdown(
+                f"**🎯 Kâr Takip ve İz Süren Planı:**\n"
+                f"- **1. Kademe (1.0R = `{r['tp1']:.2f} TL`):** Fiyat buraya gelince `Zarar Durdur` emrini **giriş maliyetinize** çekin (Pozisyon risksiz hale gelir).\n"
+                f"- **2. Kademe (1.5R = `{r['tp2']:.2f} TL`):** Fiyat burayı geçince stopu **+0.5R kâra** veya 30d **SuperTrend (`{r['st_val']:.2f} TL`)** çizgisine taşıyın.\n"
+                f"- **3. Kademe (2.5R+ = `{r['tp3']:.2f} TL` ve üzeri):** Sabit kâr al emri koymayın; her 30dk mum kapanışında **SuperTrend (`{r['st_val']:.2f} TL`)** çizgisini takip edin, ters kırılımda kapatın."
+            )
+
+            emir_ozeti = (
+                f"KONTRAT: F_{r['kod']}1226 (Veya Aktif Yakın Vade) | YÖN: {'ALIŞ (UZUN)' if r['dir']==1 else 'SATIŞ (KISA)'} | "
+                f"ADET: {r['qty']} | VADELİ STOP MESAFESİ: {'-' if r['dir']==1 else '+'}{r['stop_dist']:.2f} TL (2.0 x ATR)"
+            )
+            st.code(emir_ozeti, language="text")
+
+            with st.expander("📰 Teknik Onay ve Şirket / Makro Notları", expanded=True):
+                st.write(f"- **Teknik:** {r['durum_notu']} *(2s ADX: {r['adx']:.1f} | 2s 200 EMA: {r['ema200']:.2f})*")
+                for n in r["haberler"]:
+                    st.write(f"- {n}")
+
+# ------------------------------------------------------------------------------
+# 9. BÖLÜM 2: [HAZIRLAN] KARTLARI
+# ------------------------------------------------------------------------------
+st.subheader(f"🟡 2. [HAZIRLAN] — Trend Güçlü (ADX > {adx_threshold}), Tetik Beklenenler ({len(hazirlan_list)})")
+if not hazirlan_list:
+    st.info("Şu an hazırlık aşamasında kontrat bulunmuyor.")
+else:
+    for r in hazirlan_list:
+        box = st.container(border=True)
+        with box:
+            c1, c2, c3, c4 = st.columns([2, 1.5, 1.5, 1.5])
+            c1.markdown(f"#### 🟡 {r['kod']} ({r['ad']})")
+            c1.markdown(f"**Beklenen Yön:** `{r['yon']}` | **2s ADX:** `{r['adx']:.1f}`")
+            c2.metric("Planlanan Giriş", f"{r['entry']:.2f} TL", f"Son: {r['latest_tick']:.2f} TL")
+            c3.metric("Planlanan Adet", f"{r['qty']} Adet", f"Teminat: ~{r['margin_tl']:,.0f} TL")
+            c4.metric("Planlanan Stop", f"{r['stop']:.2f} TL", f"Mesafe: {r['stop_dist']:.2f} TL")
+
+            st.markdown(f"**Durum:** {r['durum_notu']}")
+            st.markdown(
+                f"**Kâr Takip Özeti:** `1.0R ({r['tp1']:.2f} TL)` -> Maliyete Stop | "
+                f"`1.5R ({r['tp2']:.2f} TL)` -> SuperTrend (`{r['st_val']:.2f} TL`) İz Süren"
+            )
+            with st.expander("📰 Şirket ve Makro Notları"):
+                for n in r["haberler"]:
+                    st.write(f"- {n}")
+
+# ------------------------------------------------------------------------------
+# 10. BÖLÜM 3: [PASİF / NAKİT] TABLOSU
+# ------------------------------------------------------------------------------
+st.subheader(f"⚪ 3. [PASİF / NAKİT] — Trend Zayıf (ADX <= {adx_threshold})")
+if pasif_list:
+    st.dataframe(pd.DataFrame(pasif_list), use_container_width=True, hide_index=True)
+
+# ------------------------------------------------------------------------------
+# 11. İNTERAKTİF 30DK TEKNİK GRAFİK İNCELEME
+# ------------------------------------------------------------------------------
+st.divider()
+st.subheader("📊 İnteraktif 30 Dakikalık Grafik Kontrolü")
+selected_ticker = st.selectbox(
+    "Grafiğini incelemek istediğiniz hisseyi seçin:",
+    options=list(TICKERS.keys()),
+    format_func=lambda x: f"{x.replace('.IS', '')} — {TICKERS[x]['ad']}"
+)
+
+if selected_ticker in chart_data_map:
+    cdf = chart_data_map[selected_ticker].tail(80)
+    fig = go.Figure()
+    fig.add_trace(go.Candlestick(
+        x=cdf.index, open=cdf["Open"], high=cdf["High"], low=cdf["Low"], close=cdf["Close"],
+        name="Fiyat (30dk)"
+    ))
+    fig.add_trace(go.Scatter(x=cdf.index, y=cdf["HMA55"], line=dict(color="#1f77b4", width=2), name="55 HMA"))
+    fig.add_trace(go.Scatter(x=cdf.index, y=cdf["VWAP"], line=dict(color="#9467bd", width=2), name="Günlük VWAP"))
+
+    st_green = cdf["ST_VAL"].where(cdf["ST_DIR"] == 1)
+    st_red = cdf["ST_VAL"].where(cdf["ST_DIR"] == -1)
+    fig.add_trace(go.Scatter(x=cdf.index, y=st_green, line=dict(color="#2ca02c", width=2), name="SuperTrend (Al)"))
+    fig.add_trace(go.Scatter(x=cdf.index, y=st_red, line=dict(color="#d62728", width=2), name="SuperTrend (Sat)"))
+
+    fig.update_layout(
+        height=480,
+        xaxis_rangeslider_visible=False,
+        template="plotly_dark",
+        margin=dict(l=10, r=10, t=30, b=10)
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+# ------------------------------------------------------------------------------
+# 12. OTOMATİK YENİLEME VE SESLİ UYARI SCRİPTİ
+# ------------------------------------------------------------------------------
+js_parts = ["<script>"]
+if sound_alert and len(gir_list) > 0:
+    js_parts.append("""
+    try {
+        const ctx = new (window.AudioContext || window.webkitAudioContext)();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(880, ctx.currentTime);
+        gain.gain.setValueAtTime(0.15, ctx.currentTime);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.35);
+    } catch(e) {}
+    """)
+
+if auto_refresh and wait_sec > 5:
+    js_parts.append(f"""
+    setTimeout(function() {{
+        window.parent.location.reload();
+    }}, {wait_sec * 1000});
+    """)
+js_parts.append("</script>")
+components.html("\n".join(js_parts), height=0)
