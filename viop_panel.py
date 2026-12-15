@@ -1,10 +1,18 @@
 # ==============================================================================
-# SAF V2 CANLI VİOP TARAMA VE KARAR DESTEK WEB PANELİ (STREAMLIT - REV.3)
-# Doğrudan Yahoo Chart API + SSL Sertifika Düzeltmesi + Çoklu Yedek Motor
+# SAF V2 CANLI VİOP TARAMA, HABER AKIŞI VE KARAR DESTEK WEB PANELİ (REV.4)
 # ==============================================================================
+import html
 import os
+import re
 import shutil
+import urllib.parse
 import warnings
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
+from zoneinfo import ZoneInfo
+
 warnings.filterwarnings("ignore")
 
 # Windows Türkçe karakterli kullanıcı yolu (SSL sertifika) düzeltmesi
@@ -20,9 +28,6 @@ try:
     os.environ["REQUESTS_CA_BUNDLE"] = ascii_cert_path
 except Exception:
     pass
-
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -82,8 +87,176 @@ TICKERS = {
     "YKBNK.IS": {"ad": "Yapı Kredi",   "hassasiyet": "Bankacılık endeksi (XBANK) öncüsü; faiz ve CDS hareketlerine hızlı tepki verir."}
 }
 
+TR_MONTHS = {
+    1: "Oca", 2: "Şub", 3: "Mar", 4: "Nis", 5: "May", 6: "Haz",
+    7: "Tem", 8: "Ağu", 9: "Eyl", 10: "Eki", 11: "Kas", 12: "Ara"
+}
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/json, application/xml, text/xml, */*"
+}
+
 # ------------------------------------------------------------------------------
-# 3. TEKNİK İNDİKATÖR FONKSİYONLARI
+# 3. CANLI HABER, KAP VE EKONOMİ AKIŞI MOTORU
+# ------------------------------------------------------------------------------
+NEWS_FEEDS = [
+    ("PGSUS",   "Şirket",  'PGSUS OR Pegasus hisse OR KAP'),
+    ("AKBNK",   "Şirket",  'AKBNK OR Akbank hisse OR KAP'),
+    ("FROTO",   "Şirket",  'FROTO OR "Ford Otosan" hisse OR KAP'),
+    ("THYAO",   "Şirket",  'THYAO OR "Türk Hava Yolları" hisse OR KAP'),
+    ("BIMAS",   "Şirket",  'BIMAS OR BİM hisse OR KAP'),
+    ("YKBNK",   "Şirket",  'YKBNK OR "Yapı Kredi" hisse OR KAP'),
+    ("BIST100", "Ekonomi", 'BIST 100 OR TCMB faiz OR enflasyon ekonomi'),
+    ("BRENT",   "Enerji",  '"Brent petrol" OR "petrol fiyatları" OR enerji piyasası')
+]
+
+def _parse_single_feed(symbol, default_cat, query):
+    items = []
+    encoded_q = urllib.parse.quote(query)
+    url = f"https://news.google.com/rss/search?q={encoded_q}&hl=tr&gl=TR&ceid=TR:tr"
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=6, verify=False)
+        if resp.status_code != 200:
+            return items
+        root = ET.fromstring(resp.content)
+        for item in root.findall(".//item")[:5]:
+            raw_title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "#").strip()
+            pub_date_str = (item.findtext("pubDate") or "").strip()
+            if not raw_title:
+                continue
+
+            # Kaynak adını son tire (-) işaretinden ayır
+            if " - " in raw_title:
+                parts = raw_title.rsplit(" - ", 1)
+                clean_title = parts[0].strip()
+                source_name = parts[1].strip()
+            else:
+                clean_title = raw_title
+                source_name = ""
+
+            # Tarih ayrıştırma (TSİ)
+            try:
+                dt = parsedate_to_datetime(pub_date_str).astimezone(ZoneInfo("Europe/Istanbul"))
+            except Exception:
+                dt = datetime.now(ZoneInfo("Europe/Istanbul"))
+
+            # KAP veya Kategori etiketi belirleme
+            upper_t = clean_title.upper()
+            is_kap = ("KAP" in upper_t or "KAMUYU AYDINLATMA" in upper_t or "BİLDİRİM" in upper_t) and symbol in ["PGSUS", "AKBNK", "FROTO", "THYAO", "BIMAS", "YKBNK"]
+            if is_kap:
+                cat = "Şirket (KAP)"
+                if not clean_title.startswith("KAP:"):
+                    clean_title = f"KAP: [{symbol}] {clean_title}"
+            else:
+                cat = default_cat
+
+            # Ek alt sembol eşleştirmesi
+            detected_sym = symbol
+            if symbol == "BIST100":
+                if "DOLAR" in upper_t or "KUR" in upper_t or "USD" in upper_t:
+                    detected_sym = "USDTRY"
+                elif "TCMB" in upper_t or "FAİZ" in upper_t or "ENFLASYON" in upper_t:
+                    detected_sym = "TCMB / MAKRO"
+
+            time_str = f"{dt.day:02d} {TR_MONTHS[dt.month]} {dt.strftime('%H:%M')}"
+            items.append({
+                "title": clean_title,
+                "source": source_name,
+                "link": link,
+                "symbol": detected_sym,
+                "time_str": time_str,
+                "category": cat,
+                "dt": dt
+            })
+    except Exception:
+        pass
+    return items
+
+@st.cache_data(ttl=240, show_spinner=False)
+def fetch_live_news_feed(limit=8):
+    all_items = []
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = [
+            executor.submit(_parse_single_feed, sym, cat, q)
+            for sym, cat, q in NEWS_FEEDS
+        ]
+        for fut in as_completed(futures):
+            try:
+                all_items.extend(fut.result())
+            except Exception:
+                pass
+
+    # En yeniden en eskiye sırala
+    all_items.sort(key=lambda x: x["dt"], reverse=True)
+
+    # Benzer başlıkları temizle (deduplication)
+    unique_items = []
+    seen_keys = set()
+    for it in all_items:
+        norm_key = re.sub(r"[^a-zA-Z0-9ğüşıöçĞÜŞİÖÇ]", "", it["title"].lower())[:42]
+        if norm_key and norm_key not in seen_keys:
+            seen_keys.add(norm_key)
+            unique_items.append(it)
+        if len(unique_items) >= limit:
+            break
+
+    return unique_items
+
+def render_terminal_news_table(news_items):
+    if not news_items:
+        st.info("Şu an güncel haber akışı çekilemedi; sonraki yenilemede tekrar kontrol edilecek.")
+        return
+
+    rows_html = []
+    for it in news_items:
+        safe_title = html.escape(it["title"])
+        safe_link = html.escape(it["link"], quote=True)
+        safe_sym = html.escape(it["symbol"])
+        safe_time = html.escape(it["time_str"])
+        safe_cat = html.escape(it["category"])
+        src_badge = f" <span style='color:#8b949e;font-size:11px;'>({html.escape(it['source'])})</span>" if it["source"] else ""
+
+        if "KAP" in it["category"]:
+            cat_color = "#ff7b72"
+        elif it["category"] == "Şirket":
+            cat_color = "#79c0ff"
+        elif it["category"] == "Enerji":
+            cat_color = "#ffa657"
+        else:
+            cat_color = "#7ee787"
+
+        rows_html.append(
+            f"<tr style='border-bottom:1px solid #262930;'>"
+            f"<td style='padding:7px 10px;'><a href='{safe_link}' target='_blank' style='color:#e6edf3;text-decoration:none;font-weight:500;'>• {safe_title}</a>{src_badge}</td>"
+            f"<td style='padding:7px 10px;color:#58a6ff;font-weight:600;white-space:nowrap;'>{safe_sym}</td>"
+            f"<td style='padding:7px 10px;color:#c9d1d9;white-space:nowrap;font-family:monospace;'>{safe_time}</td>"
+            f"<td style='padding:7px 10px;color:{cat_color};white-space:nowrap;font-weight:500;'>{safe_cat}</td>"
+            f"</tr>"
+        )
+
+    table_html = f"""
+    <div style="background-color:#16181d;border:1px solid #2d3139;border-radius:8px;overflow-x:auto;margin-bottom:12px;">
+        <table style="width:100%;border-collapse:collapse;font-size:13px;text-align:left;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
+            <thead>
+                <tr style="background-color:#1f232a;color:#9da7b3;border-bottom:1px solid #30363d;">
+                    <th style="padding:8px 10px;">Başlık (Ekonomi, Sektörel &amp; 6 Hisse KAP/Haber Akışı)</th>
+                    <th style="padding:8px 10px;width:130px;">İlişkili Sembol</th>
+                    <th style="padding:8px 10px;width:110px;">Zaman</th>
+                    <th style="padding:8px 10px;width:115px;">Kategori</th>
+                </tr>
+            </thead>
+            <tbody>
+                {''.join(rows_html)}
+            </tbody>
+        </table>
+    </div>
+    """
+    st.markdown(table_html, unsafe_allow_html=True)
+
+# ------------------------------------------------------------------------------
+# 4. TEKNİK İNDİKATÖR FONKSİYONLARI
 # ------------------------------------------------------------------------------
 def wma(series, period):
     weights = np.arange(1, period + 1)
@@ -145,13 +318,8 @@ def daily_vwap(df):
     return (tp * vol).groupby(dates).cumsum() / vol.groupby(dates).cumsum()
 
 # ------------------------------------------------------------------------------
-# 4. ÇOKLU KAYNAKLI VERİ ÇEKME MOTORU (DIRECT YAHOO API + YFINANCE YEDEK)
+# 5. ÇOKLU KAYNAKLI PİYASA VERİ ÇEKME MOTORU
 # ------------------------------------------------------------------------------
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Accept": "application/json"
-}
-
 def _fetch_yahoo_direct(ticker, period="60d", interval="30m"):
     last_err = None
     for host in ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]:
@@ -194,11 +362,9 @@ def _fetch_yahoo_direct(ticker, period="60d", interval="30m"):
 
 @st.cache_data(ttl=240, show_spinner=False)
 def _cached_history(ticker, period, interval):
-    # 1. Önce doğrudan Yahoo Chart API dene (curl_cffi bağımsız)
     try:
         return _fetch_yahoo_direct(ticker, period, interval)
     except Exception as direct_err:
-        # 2. Yedek olarak yfinance dene
         try:
             df = yf.Ticker(ticker).history(period=period, interval=interval, auto_adjust=False)
             if df is not None and not df.empty:
@@ -219,7 +385,7 @@ def get_history_safe(ticker, period="60d", interval="30m"):
             try:
                 df = _cached_history(ticker, period, "1h")
                 return df, None
-            except Exception as e2:
+            except Exception:
                 return None, f"{ticker} -> {str(e1)}"
         return None, f"{ticker} -> {str(e1)}"
 
@@ -271,7 +437,7 @@ def seconds_until_next_trigger(now_tr):
     return next_run, int((next_run - now_tr).total_seconds())
 
 # ------------------------------------------------------------------------------
-# 5. YAN MENÜ (KONTROL PANELİ VE RİSK AYARLARI)
+# 6. YAN MENÜ (KONTROL PANELİ VE RİSK AYARLARI)
 # ------------------------------------------------------------------------------
 with st.sidebar:
     st.header("⚙️ Saf V2 Kontrol Paneli")
@@ -294,13 +460,14 @@ with st.sidebar:
     )
 
     st.divider()
-    st.subheader("⏱️ Zamanlayıcı ve Bildirim")
+    st.subheader("📰 Haber Akışı & Zamanlayıcı")
+    news_limit = st.slider("Üst Akışta Gösterilecek Haber Sayısı", 5, 10, 8)
     auto_refresh = st.checkbox("xx:15 ve xx:45'te Otomatik Yenile", value=True)
     sound_alert = st.checkbox("GİR Sinyalinde Sesli Uyarı Çal", value=True)
     adx_threshold = st.slider("ADX Trend Eşiği", 20.0, 30.0, 25.0, 0.5)
 
 # ------------------------------------------------------------------------------
-# 6. ANA EKRAN BAŞLIĞI VE MAKRO GÖSTERGELER
+# 7. ANA EKRAN BAŞLIĞI, CANLI HABER AKIŞI VE MAKRO GÖSTERGELER
 # ------------------------------------------------------------------------------
 now_tr = datetime.now(ZoneInfo("Europe/Istanbul"))
 eff_time = now_tr - timedelta(minutes=15)
@@ -313,7 +480,13 @@ st.caption(
     f"Sonraki Otomatik Tarama: **{next_run.strftime('%H:%M')}**"
 )
 
-with st.spinner("Piyasa ve hisse verileri çekiliyor..."):
+# EN ÜSTTE CANLI HABER / KAP / EKONOMİ AKIŞI
+with st.spinner("Ekonomi, KAP ve şirket haberleri güncelleniyor..."):
+    live_news = fetch_live_news_feed(limit=news_limit)
+render_terminal_news_table(live_news)
+
+# MAKRO GÖSTERGELER
+with st.spinner("Makro göstergeler çekiliyor..."):
     macro_metrics, macro_flags = fetch_macro_data()
 
 if macro_metrics:
@@ -324,7 +497,7 @@ if macro_metrics:
 st.divider()
 
 # ------------------------------------------------------------------------------
-# 7. TÜM HİSSELERİ TARA VE SINIFLANDIR
+# 8. TÜM HİSSELERİ TARA VE SINIFLANDIR
 # ------------------------------------------------------------------------------
 gir_list, hazirlan_list, pasif_list = [], [], []
 chart_data_map = {}
@@ -461,7 +634,7 @@ if fetch_errors:
             st.code(e, language="text")
 
 # ------------------------------------------------------------------------------
-# 8. BÖLÜM 1: [GİR] KARTLARI
+# 9. BÖLÜM 1: [GİR] KARTLARI
 # ------------------------------------------------------------------------------
 st.subheader(f"🟢 1. [GİR] — Aktif Sinyal Oluşan Kontratlar ({len(gir_list)})")
 if not gir_list:
@@ -499,7 +672,7 @@ else:
                     st.write(f"- {n}")
 
 # ------------------------------------------------------------------------------
-# 9. BÖLÜM 2: [HAZIRLAN] KARTLARI
+# 10. BÖLÜM 2: [HAZIRLAN] KARTLARI
 # ------------------------------------------------------------------------------
 st.subheader(f"🟡 2. [HAZIRLAN] — Trend Güçlü (ADX > {adx_threshold}), Tetik Beklenenler ({len(hazirlan_list)})")
 if not hazirlan_list:
@@ -525,14 +698,14 @@ else:
                     st.write(f"- {n}")
 
 # ------------------------------------------------------------------------------
-# 10. BÖLÜM 3: [PASİF / NAKİT] TABLOSU
+# 11. BÖLÜM 3: [PASİF / NAKİT] TABLOSU
 # ------------------------------------------------------------------------------
 st.subheader(f"⚪ 3. [PASİF / NAKİT] — Trend Zayıf (ADX <= {adx_threshold})")
 if pasif_list:
     st.dataframe(pd.DataFrame(pasif_list), use_container_width=True, hide_index=True)
 
 # ------------------------------------------------------------------------------
-# 11. İNTERAKTİF 30DK TEKNİK GRAFİK İNCELEME
+# 12. İNTERAKTİF 30DK TEKNİK GRAFİK İNCELEME
 # ------------------------------------------------------------------------------
 st.divider()
 st.subheader("📊 İnteraktif 30 Dakikalık Grafik Kontrolü")
@@ -566,7 +739,7 @@ if selected_ticker in chart_data_map:
     st.plotly_chart(fig, use_container_width=True)
 
 # ------------------------------------------------------------------------------
-# 12. OTOMATİK YENİLEME VE SESLİ UYARI SCRİPTİ
+# 13. OTOMATİK YENİLEME VE SESLİ UYARI SCRİPTİ
 # ------------------------------------------------------------------------------
 js_parts = ["<script>"]
 if sound_alert and len(gir_list) > 0:
