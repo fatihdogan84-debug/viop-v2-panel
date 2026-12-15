@@ -1,5 +1,5 @@
 # ==============================================================================
-# SAF V2 CANLI VİOP TARAMA, HABER AKIŞI VE KARAR DESTEK WEB PANELİ (REV.4)
+# CANLI VİOP TARAMA, HABER AKIŞI VE KARAR DESTEK WEB PANELİ (REV.4)
 # ==============================================================================
 import html
 import os
